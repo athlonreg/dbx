@@ -1,5 +1,9 @@
 mod auth;
+// 二次开发接缝：Web 端多用户认证路由与中间件。
+mod auth_multi;
 mod captcha;
+// 二次开发接缝：审计中间件。
+mod audit_middleware;
 mod credentials;
 mod demo;
 mod error;
@@ -7,6 +11,8 @@ mod routes;
 mod sse;
 mod ssh_prompt;
 mod state;
+// 二次开发接缝：基于 SQLite 的用户表实现。
+mod user_store_sqlite;
 mod web_mcp;
 
 use std::collections::{HashMap, HashSet};
@@ -643,6 +649,42 @@ async fn serve() -> Result<(), String> {
     } else {
         WebMcpRuntime::disabled()
     });
+    // 二次开发：多用户状态。仅在未禁用密码时启用，免密码模式保持上游单用户行为。
+    let multi_user = if password_disabled {
+        None
+    } else {
+        let store = user_store_sqlite::SqliteUserStore::new(data_dir.join("dbx.db"));
+        if let Err(error) = store.migrate() {
+            log::error!("Failed to initialise web_users table: {error}");
+        }
+        let idle_timeout_minutes =
+            std::env::var("DBX_SESSION_IDLE_TIMEOUT_MINUTES").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        Some(Arc::new(auth_multi::MultiUserState::new(Arc::new(store), idle_timeout_minutes)))
+    };
+
+    // 二次开发：审计落盘器。默认关闭，`DBX_WEB_AUDIT_LOG=1` 开启。
+    // 审计目录默认在 data_dir/audit，可用 `DBX_WEB_AUDIT_DIR` 覆盖。
+    // 目录按天分文件（audit-YYYY-MM-DD.jsonl），JSON Lines 便于外部采集。
+    let audit = if std::env::var("DBX_WEB_AUDIT_LOG").ok().as_deref() == Some("1") {
+        let audit_dir = std::env::var("DBX_WEB_AUDIT_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("audit"));
+        match dbx_audit::AuditSink::start(&audit_dir).await {
+            Ok(sink) => {
+                tracing::info!("Web audit log enabled at {}", audit_dir.display());
+                Some(sink)
+            }
+            Err(error) => {
+                log::error!("Failed to start web audit sink at {}: {error}", audit_dir.display());
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let web_state = Arc::new(WebState {
         app: app_state,
         data_dir,
@@ -652,6 +694,8 @@ async fn serve() -> Result<(), String> {
         password_disabled,
         password_viewer_enabled,
         password_hash: RwLock::new(password_hash),
+        multi_user,
+        audit,
         sessions: RwLock::new(HashSet::new()),
         sse_channels: RwLock::new(HashMap::new()),
         transfer_progress_channels: RwLock::new(HashMap::new()),
@@ -697,10 +741,17 @@ async fn serve() -> Result<(), String> {
         // body before any rate limiting runs.
         .route("/auth/login", post(auth::login).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)))
         .route("/auth/captcha", get(auth::captcha))
-        .route("/auth/check", get(auth::check))
+        // 二次开发接缝：`/auth/check` 改由 `auth_multi::check` 处理。
+        // 该函数在**禁用多用户时原样委托**上游 `auth::check`（语义零漂移），
+        // 仅额外附加一个 `mode` 字段（`"single"` / `"multi"`），前端据此判定模式。
+        // 这是唯一的"模式探测"入口——只改这一处，其余 `/auth/*` 端点保持上游不动。
+        .route("/auth/check", get(auth_multi::check))
         .route("/auth/setup", post(auth::setup).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)))
         .route("/auth/change-password", post(auth::change_password).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)))
         .route("/auth/logout", post(auth::logout))
+        // 二次开发接缝：多用户认证路由。与上游 `/auth/*` 并存，前端在检测到
+        // 多用户模式时改走 `/auth/multi/*`（见 `auth_multi` 模块头注释）。
+        .merge(auth_multi::auth_router())
         // Connection
         .route("/connection/test", post(routes::connection::test_connection))
         .route("/connection/test-info", post(routes::connection::test_connection_with_info))
@@ -1650,9 +1701,21 @@ async fn serve() -> Result<(), String> {
 
     let api = add_mq_routes(api)
         .layer(middleware::from_fn_with_state(web_state.clone(), migration_gate))
-        .layer(middleware::from_fn_with_state(web_state.clone(), demo::demo_mode_gate))
-        .layer(middleware::from_fn_with_state(web_state.clone(), auth::auth_middleware))
-        .with_state(web_state.clone());
+        .layer(middleware::from_fn_with_state(web_state.clone(), demo::demo_mode_gate));
+
+    // 二次开发接缝：鉴权中间件「二选一」。
+    // - 启用多用户时：用 `auth_multi::middleware`（校验多用户 token，并注入两种 owner）；
+    // - 未启用时：保持上游 `auth::auth_middleware`（单密码 + 会话 token）。
+    // 二者不叠加——上游单密码语义无法通过多用户 token，叠加只会互相否决。
+    let api = if web_state.multi_user.is_some() {
+        api.layer(middleware::from_fn_with_state(web_state.clone(), auth_multi::middleware))
+    } else {
+        api.layer(middleware::from_fn_with_state(web_state.clone(), auth::auth_middleware))
+    }
+    // 二次开发接缝：审计层。放在鉴权之后，才能拿到已认证身份。
+    // 未启用审计时（web_state.audit 为 None）中间件内部零开销直通。
+    .layer(middleware::from_fn_with_state(web_state.clone(), audit_middleware::audit))
+    .with_state(web_state.clone());
 
     // Build app
     let mut app = Router::new()

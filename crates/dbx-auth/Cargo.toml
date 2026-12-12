@@ -1,0 +1,25 @@
+# 上游 workspace 成员（见根 Cargo.toml 的 members）；本文件不含 [workspace] 段。
+
+[package]
+name = "dbx-auth"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Multi-user authentication core for DBX Web (secondary development)."
+publish = false
+
+# 零 workspace 依赖：本 crate 不依赖 dbx-core / dbx-types / dbx-platform，
+# 存储经 trait 注入，便于单元测试与未来替换后端。
+[dependencies]
+# `rand_core` 打开 `getrandom` feature，为 SaltString::generate 提供 OsRng。
+argon2 = "0.5"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1.0", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+# 与上游保持一致的大版本，避免引入第二个 thiserror 版本。
+thiserror = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+# 仅测试断言使用（密码哈希不得被序列化）。
+serde_json = "1.0"

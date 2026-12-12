@@ -300,6 +300,17 @@ pub struct Storage {
     migration_failure: Arc<Mutex<Option<MigrationFailure>>>,
     desktop_credential_recovery: bool,
     credential_reset_confirmation: Arc<Mutex<Option<credential_reset::Confirmation>>>,
+    /// 二次开发接缝：按用户 owner 打开的独立业务库连接。
+    ///
+    /// - key = owner（用户 ID，`u_xxx`）；`None`/空串代表默认（桌面端、CLI、未启用多用户的 Web）。
+    /// - 默认库不进本表：它的连接就是 `self.db`，保持上游语义零变化。
+    ///
+    /// 惰性打开：首次有请求访问某用户数据时，才把该用户目录下的 `dbx.db`
+    /// 建库并缓存连接。500 用户的量级下，只有活跃用户会占用连接。
+    ///
+    /// 之所以能一处覆盖全部 188 个业务方法：它们全部经由 [`Storage::with_conn`]
+    /// 进入，`with_conn` 是本表唯一的消费点。
+    tenant_dbs: Arc<Mutex<HashMap<String, SqliteHandle>>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1628,6 +1639,7 @@ impl Storage {
             migration_failure: Arc::new(Mutex::new(None)),
             desktop_credential_recovery: false,
             credential_reset_confirmation: Arc::new(Mutex::new(None)),
+            tenant_dbs: Arc::new(Mutex::new(HashMap::new())),
         };
         // Best-effort: switching journal mode is itself a lock-sensitive
         // operation, so a transient failure here (e.g. another process
@@ -2818,13 +2830,95 @@ impl Storage {
         .await
     }
 
+    /// 全部业务持久化操作的唯一运行时入口。
+    ///
+    /// # 二次开发接缝：按 owner 路由
+    ///
+    /// 当当前任务上下文带有用户 owner（Web 多用户模式下的已认证请求，
+    /// 由 `auth_multi::middleware` 注入）时，本方法改用该用户自己的
+    /// `users/<user_id>/dbx.db` 连接执行——从而实现**物理隔离**：不同用户
+    /// 的会话、连接、片段、AI 配置等业务数据互不可见。
+    ///
+    /// owner 为空时（桌面端、CLI、未启用多用户的 Web、启动期迁移）行为与
+    /// 上游完全一致，仍走 `self.db`。
+    ///
+    /// 之所以只改这一处就能覆盖全部 188 个业务方法：它们无一例外地经由
+    /// 本方法进入。这是本次二次开发最重要的收敛点。
     async fn with_conn<T, F>(&self, f: F) -> Result<T, String>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
     {
-        let db = self.db.clone();
+        // 仅在有 owner 时才查表；默认路径保持与上游逐字相同。
+        let tenant = self.tenant_handle().await?;
+        let db = match tenant {
+            Some(handle) => handle,
+            None => self.db.clone(),
+        };
         tokio::task::spawn_blocking(move || db.with_connection(f)).await.map_err(|e| e.to_string())?
+    }
+
+    /// 解析当前 owner 对应的连接句柄。
+    ///
+    /// - 无 owner → `Ok(None)`（调用方回落到 `self.db`）。
+    /// - 有 owner → 打开/复用 `users/<owner>/dbx.db`，返回 `Ok(Some(handle))`。
+    ///
+    /// 首次打开某用户库时会执行与主库相同的 schema 初始化，使其具备完整的
+    /// 业务表结构；该过程幂等，重复调用无副作用。
+    async fn tenant_handle(&self) -> Result<Option<SqliteHandle>, String> {
+        let Some(owner) = crate::multi_tenant::current_user_owner() else {
+            return Ok(None);
+        };
+        if owner.is_empty() {
+            return Ok(None);
+        }
+        if !crate::multi_tenant::is_safe_user_id(&owner) {
+            return Err(format!("unsafe user owner identifier: {owner:?}"));
+        }
+
+        // 快路径：已有连接直接复用。
+        if let Some(handle) = self.tenant_dbs.lock().map_err(|e| e.to_string())?.get(&owner) {
+            return Ok(Some(handle.clone()));
+        }
+
+        // 慢路径：首次访问该用户，打开（必要时创建）其独立库并初始化 schema。
+        let layout = crate::multi_tenant::TenantLayout::new(self.data_dir());
+        let db_path = layout.user_db_path(Some(&owner));
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("failed to create user dir: {e}"))?;
+        }
+        let path_str = db_path.to_string_lossy().to_string();
+        let handle = connect_path_create_if_missing(&path_str).await?;
+
+        // 与主库一致的 schema 初始化：先建表，再补列（幂等）。
+        {
+            let schema_handle = handle.clone();
+            tokio::task::spawn_blocking(move || {
+                schema_handle.with_connection(|conn| {
+                    for statement in SCHEMA_STATEMENTS {
+                        conn.execute(statement, []).map_err(|e| e.to_string())?;
+                    }
+                    ensure_history_columns_sync(conn)?;
+                    ensure_connection_secret_columns_sync(conn)?;
+                    ensure_saved_sql_columns_sync(conn)?;
+                    ensure_tab_runtime_cache_columns_sync(conn)?;
+                    ensure_schema_cache_columns_sync(conn)?;
+                    ensure_ai_configs_columns_sync(conn)?;
+                    ensure_state_store_columns_sync(conn)?;
+                    ensure_ai_conversations_columns_sync(conn)?;
+                    ensure_ai_runs_columns_sync(conn)?;
+                    backfill_ai_conversation_connections(conn)
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+        restrict_db_file_permissions(&db_path);
+
+        // 双检锁：并发首访时以先入库者为准，后到者丢弃自己的连接句柄。
+        let mut guard = self.tenant_dbs.lock().map_err(|e| e.to_string())?;
+        let handle = guard.entry(owner).or_insert(handle).clone();
+        Ok(Some(handle))
     }
 }
 
@@ -18239,5 +18333,130 @@ mod tests {
         assert_eq!(detail.transfer.unwrap().selected_object_count, Some(0));
         assert!(reopened.delete_task_run(&run.run_id).await.unwrap());
         assert!(reopened.get_task_run_detail(&run.run_id).await.unwrap().is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // 二次开发接缝：按 owner 路由的数据隔离验证。
+    //
+    // 这些测试直接打在 `with_conn` 上（而非某个具体业务方法），因为
+    // `with_conn` 是全部 188 个业务方法的唯一运行时入口——它的行为就等价于
+    // 「所有业务数据」的行为。
+    // -----------------------------------------------------------------------
+
+    /// 在指定 owner 上下文中创建一个仅该 owner 可见的标记表。
+    ///
+    /// 用原生 SQL 而非业务方法：不依赖上游方法名，上游重命名业务方法也
+    /// 不会让这个测试失效。
+    async fn create_marker(storage: &Storage, owner: Option<&str>, marker: &str) {
+        let marker = marker.to_string();
+        crate::multi_tenant::with_user_owner(owner.map(str::to_string), async {
+            storage
+                .with_conn(move |conn| {
+                    conn.execute("CREATE TABLE IF NOT EXISTS __tenant_probe (v TEXT)", [])
+                        .map_err(|e| e.to_string())?;
+                    conn.execute("INSERT INTO __tenant_probe (v) VALUES (?1)", [&marker]).map_err(|e| e.to_string())?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+
+    /// 统计在指定 owner 上下文中 `__tenant_probe` 表的行数。
+    async fn count_markers(storage: &Storage, owner: Option<&str>) -> i64 {
+        crate::multi_tenant::with_user_owner(owner.map(str::to_string), async {
+            storage
+                .with_conn(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM __tenant_probe", [], |row| row.get::<_, i64>(0))
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap()
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn tenant_owner_isolation_separates_user_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("dbx.db")).await.unwrap();
+
+        // alice 写一条，bob 写两条：
+        create_marker(&storage, Some("u_alice"), "a1").await;
+        create_marker(&storage, Some("u_bob"), "b1").await;
+        create_marker(&storage, Some("u_bob"), "b2").await;
+
+        // 各自只能看到自己的数据。
+        assert_eq!(count_markers(&storage, Some("u_alice")).await, 1);
+        assert_eq!(count_markers(&storage, Some("u_bob")).await, 2);
+
+        // 默认（无 owner）库是独立的第三个库，没被污染。
+        let default_count = storage
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='__tenant_probe'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(default_count, 0, "默认库不应出现用户库的表");
+
+        // 用户库落在 users/<owner>/dbx.db。
+        assert!(dir.path().join("users/u_alice/dbx.db").exists());
+        assert!(dir.path().join("users/u_bob/dbx.db").exists());
+    }
+
+    #[tokio::test]
+    async fn tenant_data_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("dbx.db");
+        {
+            let storage = Storage::open(&db_path).await.unwrap();
+            create_marker(&storage, Some("u_carol"), "persisted").await;
+        }
+        // 重新打开：用户库连接是新的，但数据应仍在。
+        let reopened = Storage::open(&db_path).await.unwrap();
+        assert_eq!(count_markers(&reopened, Some("u_carol")).await, 1);
+    }
+
+    #[tokio::test]
+    async fn tenant_rejects_unsafe_owner_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("dbx.db")).await.unwrap();
+
+        // 路径穿越尝试必须在拼接路径之前被拒绝。
+        let result = crate::multi_tenant::with_user_owner(Some("../../etc".to_string()), async {
+            storage.with_conn(|_conn| Ok(())).await
+        })
+        .await;
+        assert!(result.is_err(), "不安全的 owner 必须被拒绝，而不是拼进路径");
+
+        // 确认没有在 data_dir 之外创建任何目录。
+        assert!(!dir.path().parent().unwrap().join("etc").exists());
+    }
+
+    #[tokio::test]
+    async fn default_owner_uses_main_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("dbx.db")).await.unwrap();
+
+        // 无 owner：写入主库。
+        create_marker(&storage, None, "main").await;
+        assert_eq!(count_markers(&storage, None).await, 1);
+        // 主库里确实有这张表（证明走的是 self.db 而非用户库）。
+        let in_main = storage
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM __tenant_probe", [], |row| row.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(in_main, 1);
+        // 不应创建 users/ 目录。
+        assert!(!dir.path().join("users").exists());
     }
 }

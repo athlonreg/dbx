@@ -1098,6 +1098,8 @@ export default {
     setupTitle: "Set up access password",
     setupDescription: "Set a password to protect your instance",
     loginDescription: "Database management tool",
+    username: "Username",
+    enterUsername: "Enter your username",
     newPassword: "Enter new password",
     confirmPassword: "Confirm password",
     enterPassword: "Enter access password",

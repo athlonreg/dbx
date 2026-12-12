@@ -1652,6 +1652,8 @@ mod tests {
             password_viewer_enabled: true,
             demo_mode: false,
             password_hash: RwLock::new(None),
+            multi_user: None,
+            audit: None,
             sessions: RwLock::new(HashSet::new()),
             sse_channels: RwLock::new(HashMap::new()),
             transfer_progress_channels: RwLock::new(HashMap::new()),

@@ -27,6 +27,12 @@ embed-static = ["dep:rust-embed", "dep:mime_guess"]
 [dependencies]
 dbx-core = { path = "../dbx-core", default-features = false, features = ["openapi"] }
 dbx-mcp = { path = "../dbx-mcp", default-features = false }
+# 二次开发：多用户认证核心与审计核心（均为独立 crate，零 workspace 反向依赖）。
+dbx-auth = { path = "../dbx-auth" }
+dbx-audit = { path = "../dbx-audit" }
+# 用户表读写。版本与上游 dbx-core 一致；不在此处指定 SQLite 后端 feature，
+# 由 dbx-web 既有的 sqlite-sqlcipher / dbx-core 链路统一决定，避免 feature 冲突。
+rusqlite = { version = "0.32", default-features = false }
 redis = { version = "1.7.1", features = ["tokio-comp"] }
 axum = { version = "0.8", features = ["multipart", "ws"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "compression-gzip", "trace"] }

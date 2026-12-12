@@ -42,6 +42,11 @@ pub struct WebState {
     /// `DBX_DEMO_MODE`：公网演示部署的封锁开关（见 `demo` 模块）。
     pub demo_mode: bool,
     pub password_hash: RwLock<Option<String>>,
+    /// 二次开发接缝：多用户账号能力。`None` 表示未启用（免密码模式或显式关闭），
+    /// 此时 Web 端保持上游的单密码单用户语义。
+    pub multi_user: Option<std::sync::Arc<crate::auth_multi::MultiUserState>>,
+    /// 二次开发接缝：审计落盘器。`None` 表示未启用，此时审计中间件零开销直通。
+    pub audit: Option<dbx_audit::AuditSink>,
     pub sessions: RwLock<HashSet<String>>,
     pub sse_channels: RwLock<HashMap<String, broadcast::Sender<String>>>,
     pub transfer_progress_channels: RwLock<HashMap<String, Arc<TransferProgressChannel>>>,
@@ -85,6 +90,8 @@ impl WebState {
             password_viewer_enabled: true,
             demo_mode: false,
             password_hash: RwLock::new(None),
+            multi_user: None,
+            audit: None,
             sessions: RwLock::new(HashSet::new()),
             sse_channels: RwLock::new(HashMap::new()),
             transfer_progress_channels: RwLock::new(HashMap::new()),

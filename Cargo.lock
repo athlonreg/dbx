@@ -2255,6 +2255,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbx-audit"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "dbx-auth"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "dbx-cli"
 version = "0.4.151"
 dependencies = [
@@ -2805,6 +2830,8 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "dbx-audit",
+ "dbx-auth",
  "dbx-core",
  "dbx-mcp",
  "futures",
@@ -2814,6 +2841,7 @@ dependencies = [
  "pbkdf2 0.12.2",
  "redis",
  "reqwest 0.12.28",
+ "rusqlite",
  "rust-embed",
  "rustls 0.23.43",
  "serde",

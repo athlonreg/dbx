@@ -62,6 +62,11 @@ COPY crates/dbx-mcp/Cargo.toml crates/dbx-mcp/
 COPY crates/dbx-cli/Cargo.toml crates/dbx-cli/
 COPY crates/dbx-tauri-consul/Cargo.toml crates/dbx-tauri-consul/
 COPY crates/dbx-tauri-schema/Cargo.toml crates/dbx-tauri-schema/
+# 二次开发新增成员（被 dbx-web 依赖）。根 Cargo.toml 的 members 声明了它们，
+# 只要这里漏 COPY 其 Cargo.toml，`cargo metadata` 就会 exit 101
+# （failed to load manifest for workspace member）——镜像在首次编译处即崩。
+COPY crates/dbx-auth/Cargo.toml crates/dbx-auth/
+COPY crates/dbx-audit/Cargo.toml crates/dbx-audit/
 COPY src-tauri/Cargo.toml src-tauri/
 # Copy every vendored crate: root Cargo.toml [patch.crates-io] points at
 # vendor/{ctor,rumqttc,dirs-sys,pageant,wry}; omitting any breaks the offline build.
@@ -77,6 +82,8 @@ RUN mkdir -p crates/dbx-core/src && echo '' > crates/dbx-core/src/lib.rs \
     && mkdir -p crates/dbx-web/src && echo 'fn main() {}' > crates/dbx-web/src/main.rs \
     && mkdir -p crates/dbx-mcp/src && echo '' > crates/dbx-mcp/src/lib.rs && echo 'fn main() {}' > crates/dbx-mcp/src/main.rs \
     && mkdir -p crates/dbx-cli/src && echo 'fn main() {}' > crates/dbx-cli/src/main.rs \
+    && mkdir -p crates/dbx-auth/src && echo '' > crates/dbx-auth/src/lib.rs \
+    && mkdir -p crates/dbx-audit/src && echo '' > crates/dbx-audit/src/lib.rs \
     && mkdir -p src-tauri/src && echo 'fn main() {}' > src-tauri/src/main.rs && echo 'pub fn run() {}' > src-tauri/src/lib.rs
 
 COPY src-tauri/build.rs src-tauri/
@@ -105,6 +112,27 @@ COPY plugins/connection-types/ plugins/connection-types/
 # dummy-source binary compiled above. Touch all .rs files so cargo detects the
 # source change and recompiles instead of reusing the dummy binary.
 RUN find crates/ -name '*.rs' -exec touch {} +
+
+# 目标架构的 fontconfig/freetype 开发包是否齐备，取决于**构建主机**架构，而非目标架构。
+# 上游 CI 跑在 amd64 主机：基础镜像自带 x86_64 库，第 3 步补的是 :arm64 交叉库，
+# 两种目标都成立。但在非 amd64 主机（如 arm64 开发机）上构建 amd64 目标时，
+# 基础镜像只带 aarch64 库，`/usr/lib/x86_64-linux-gnu/` 下没有 libfontconfig.so；
+# 链接搜索列表里该目录虽排在 aarch64 目录之前，却因目录为空而落到后者，
+# 于是报 `libfontconfig.so is incompatible with elf_x86_64`（dbx-web 收尾链接失败）。
+# 这里按目标架构补齐；已存在则整段跳过，因此在 amd64 主机上完全幂等，
+# 不改变上游 CI 既有行为。
+RUN case "$TARGETARCH" in \
+      amd64) extra_arch=x86_64-linux-gnu; add_arch=amd64 ;; \
+      arm64) extra_arch=aarch64-linux-gnu; add_arch=arm64 ;; \
+      *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && if [ ! -e "/usr/lib/$extra_arch/libfontconfig.so" ]; then \
+         dpkg --add-architecture "$add_arch" \
+         && apt-get update \
+         && apt-get install -y --no-install-recommends \
+              "libfontconfig-dev:$add_arch" "libfreetype-dev:$add_arch" \
+         && rm -rf /var/lib/apt/lists/*; \
+       fi
 
 RUN case "$TARGETARCH" in \
       amd64) rust_target=x86_64-unknown-linux-gnu; lib_arch=x86_64-linux-gnu ;; \

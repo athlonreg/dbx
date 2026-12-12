@@ -872,6 +872,8 @@ export default withEnglishFallback({
     setupTitle: "設定存取密碼",
     setupDescription: "設定密碼以保護您的實例",
     loginDescription: "資料庫管理工具",
+    username: "使用者名稱",
+    enterUsername: "請輸入使用者名稱",
     newPassword: "輸入新密碼",
     confirmPassword: "確認密碼",
     enterPassword: "請輸入存取密碼",

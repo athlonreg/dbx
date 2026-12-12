@@ -1032,6 +1032,8 @@ export default withEnglishFallback({
     setupTitle: "设置访问密码",
     setupDescription: "设置密码以保护您的实例",
     loginDescription: "数据库管理工具",
+    username: "用户名",
+    enterUsername: "请输入用户名",
     newPassword: "输入新密码",
     confirmPassword: "确认密码",
     enterPassword: "请输入访问密码",

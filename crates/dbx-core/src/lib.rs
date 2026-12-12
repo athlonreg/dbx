@@ -5,6 +5,8 @@ pub mod ai;
 pub mod cc_switch;
 pub mod data;
 pub mod host;
+// 二次开发接缝：多租户 owner 上下文与按用户数据路由。
+pub mod multi_tenant;
 pub mod observability;
 pub mod persistence;
 pub mod safety;

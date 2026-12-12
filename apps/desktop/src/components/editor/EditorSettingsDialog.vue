@@ -467,6 +467,7 @@ import {
   writeS3LastUploadAt,
 } from "@/lib/s3/s3AutoUploadConfig";
 import { apiUrl, webPath } from "@/lib/common/webPath";
+import { authEndpoint } from "@/lib/auth/authMode";
 import { DEFAULT_DATA_GRID_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, normalizeCustomFontFamilyInput, readableFontFamily, SYSTEM_UI_FONT_FAMILY } from "@/lib/app/appFonts";
 import { buildFontFamilyOptions, displayFontFamily, isPresetFontFamily, loadSystemFontNames } from "@/lib/app/fontFamilyOptions";
 import { buildAppSupportInfoRows, formatAppSupportInfoForClipboard, type AppSupportInfoLabels } from "@/lib/app/supportInfo";
@@ -7212,7 +7213,7 @@ async function changePassword() {
   changingPassword.value = true;
   passwordMessage.value = "";
   try {
-    const res = await fetch(apiUrl("/api/auth/change-password"), {
+    const res = await fetch(apiUrl(authEndpoint("/api/auth/change-password")), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
